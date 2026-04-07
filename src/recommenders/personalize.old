@@ -1,0 +1,184 @@
+from datetime import datetime, timedelta
+
+import pandas as pd
+from psycopg2.extras import execute_values
+
+from src.core.database import get_connection
+
+
+def generate_personalized_recommendation(
+    session_id: str, current_product_id: str, top_k: int = 5
+):
+    """
+    Real-Time Personalization Engine for the Food Recommendation System.
+    """
+    conn = get_connection()
+    try:
+        # ==========================================
+        # CANDIDATE GENERATION
+        # ==========================================
+        sim_query = f"""
+            SELECT ps.product_b_id, ps.similarity_score, 
+                   ps.collaborative_score, ps.content_score,
+                   COALESCE(array_to_string(pa.dietary_tags::text[], ' '), '') AS dietary_tags, 
+                   COALESCE(c.name, '') as cuisine_name, 
+                   COALESCE(array_to_string(pa.taste_profile::text[], ' '), '') AS taste_profile, 
+                   pa.spice_level
+            FROM product_similarities ps
+            JOIN products p ON ps.product_b_id = p.id
+            LEFT JOIN product_attributes pa ON p.id = pa.product_id
+            LEFT JOIN cuisines c ON pa.cuisine_id = c.id
+            WHERE ps.product_a_id = '{current_product_id}'
+            ORDER BY ps.similarity_score DESC
+            LIMIT 50;
+        """
+
+        # Use psycopg2 cursor directly to avoid SQLAlchemy warnings in Pandas
+        with conn.cursor() as cur:
+            cur.execute(sim_query)
+            rows = cur.fetchall()
+            col_names = [desc[0] for desc in cur.description]
+            df_candidates = pd.DataFrame(rows, columns=col_names)
+
+        if df_candidates.empty:
+            return []
+
+        # ==========================================
+        # SESSION PROFILE
+        # ==========================================
+        pref_query = f"""
+            SELECT dietary_restrictions, favorite_cuisines, taste_profile, avg_spice_preference
+            FROM session_preferences
+            WHERE session_id = '{session_id}';
+        """
+
+        with conn.cursor() as cur:
+            cur.execute(pref_query)
+            pref_rows = cur.fetchall()
+            if not pref_rows:
+                # If no preferences exist, return original Top K immediately
+                return df_candidates.head(top_k)[
+                    ["product_b_id", "similarity_score"]
+                ].to_dict("records")
+
+            pref_cols = [desc[0] for desc in cur.description]
+            df_pref = pd.DataFrame(pref_rows, columns=pref_cols)
+
+        prefs = df_pref.iloc[0]
+
+        # ==========================================
+        # HARD FILTERING
+        # ==========================================
+        # Only trigger if user EXPLICITLY requested restrictions (e.g., toggled "Vegan Only" mode)
+        if prefs["dietary_restrictions"]:
+            for restriction in prefs["dietary_restrictions"]:
+                # Keep only products containing the exact restriction tag
+                df_candidates = df_candidates[
+                    df_candidates["dietary_tags"]
+                    .astype(str)
+                    .str.contains(restriction, case=False, na=False)
+                ]
+
+        # If Hard Filter removes all candidates, return empty safely
+        if df_candidates.empty:
+            return []
+
+        # ==========================================
+        # SOFT BOOSTING
+        # ==========================================
+        def calculate_boost(row):
+            boost = 0.0
+
+            # Matching Cuisine -> +0.15 points
+            if (
+                prefs["favorite_cuisines"]
+                and row["cuisine_name"] in prefs["favorite_cuisines"]
+            ):
+                boost += 0.15
+
+            # Matching Taste Profile -> +0.1 points
+            if prefs["taste_profile"]:
+                for taste in prefs["taste_profile"]:
+                    if taste in str(row["taste_profile"]):
+                        boost += 0.1
+
+            # Matching Spice Level (difference <= 1) -> +0.05 points
+            if pd.notna(prefs["avg_spice_preference"]) and pd.notna(row["spice_level"]):
+                if abs(prefs["avg_spice_preference"] - float(row["spice_level"])) <= 1:
+                    boost += 0.05
+
+            return boost
+
+        df_candidates["boost_score"] = df_candidates.apply(calculate_boost, axis=1)
+        df_candidates["final_hybrid_score"] = (
+            df_candidates["similarity_score"] + df_candidates["boost_score"]
+        )
+
+        # ==========================================
+        # SORT & PREPARE FOR CACHING
+        # ==========================================
+        df_final = df_candidates.sort_values(
+            by="final_hybrid_score", ascending=False
+        ).head(top_k)
+
+        # Setup metadata for caching
+        model_version = "v1.0-realtime-hybrid"
+        expires_at = datetime.now() + timedelta(hours=4)
+        reason_text = (
+            f"Suggested based on item {current_product_id} and current preferences."
+        )
+
+        records_to_insert = []
+        for rank, row in enumerate(df_final.itertuples(), start=1):
+            records_to_insert.append(
+                (
+                    session_id,
+                    row.product_b_id,
+                    float(row.collaborative_score),
+                    float(row.content_score),
+                    float(row.final_hybrid_score),
+                    rank,
+                    reason_text,
+                    model_version,
+                    expires_at,
+                )
+            )
+
+        # ==========================================
+        # CACHE INTO DATABASE
+        # ==========================================
+        if records_to_insert:
+            with conn.cursor() as cur:
+                # Use Upsert to accumulate score, keeping the highest hybrid_score if the product is already recommended.
+                insert_query = """
+                    INSERT INTO recommendations (
+                        session_id, product_id, 
+                        collaborative_score, content_score, hybrid_score, 
+                        rank, reason, model_version, expires_at
+                    )
+                    VALUES %s
+                    ON CONFLICT (session_id, product_id, model_version) DO UPDATE
+                    SET 
+                        hybrid_score = GREATEST(recommendations.hybrid_score, EXCLUDED.hybrid_score),
+                        collaborative_score = EXCLUDED.collaborative_score,
+                        content_score = EXCLUDED.content_score,
+                        reason = EXCLUDED.reason,
+                        expires_at = EXCLUDED.expires_at,
+                        rank = EXCLUDED.rank;
+                """
+                execute_values(cur, insert_query, records_to_insert)
+                conn.commit()
+                print(
+                    f"Upserted {len(records_to_insert)} items to Recommendations for Session {session_id}"
+                )
+
+        return df_final[["product_b_id", "final_hybrid_score"]].to_dict("records")
+
+    except Exception as e:
+        print(f"Error during real-time personalization: {e}")
+        if conn:
+            conn.rollback()
+        return []
+    finally:
+        if conn:
+            conn.close()

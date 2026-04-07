@@ -1,0 +1,113 @@
+# HYBRID FOOD RECOMMENDATION ENGINE
+
+## System Overview
+
+This repository implements an AI microservice for a restaurant ordering (F&B) system. It uses a Hybrid Recommendation
+architecture that combines item content features with user behavior to deliver personalized recommendations in
+real-time. The system is designed to be modular, scalable, and efficient, leveraging FastAPI for the API layer,
+PostgreSQL for data storage, and Python libraries like scikit-learn and implicit for machine learning.
+
+---
+
+## Folder Structure
+
+```text
+recommendation-service/
+│
+├── src/
+│   ├── core/
+│   │   ├── __init__.py
+│   │   ├── config.py             # Environment variable management (ENV)
+│   │   └── database.py           # Connection pool initialization for PostgreSQL (psycopg2)
+│   │
+│   ├── schemas/
+│   │   ├── __init__.py
+│   │   └── payload.py            # Pydantic models for API request/response
+│   │
+│   ├── recommenders/
+│   │   ├── __init__.py
+│   │   ├── content_based.py      # TF-IDF & Cosine Similarity training module
+│   │   ├── collaborative.py      # Alternating Least Squares (ALS) training module
+│   │   └── personalize.py        # Real-time inference, hard/soft filtering & caching
+│   │
+│   └── main.py                   # Application entrypoint, FastAPI endpoints
+│
+├── requirements.txt              # Python dependencies 
+└── README.md                     # System architecture documentation
+```
+
+---
+
+## Core
+
+The system addresses two key problems in F&B recommendation: overcoming cold start and maximizing
+cross-selling opportunities.
+
+Content-Based Filtering (CBF) - handling Cold Start
+
+- Technique: Apply NLP (TF-IDF vectorization) to product metadata.
+- Mechanism: Compute cosine similarity between product vectors.
+- Purpose: When a new product is added (no historical purchase data), this method finds similar
+  items based on content alone for immediate recommendation.
+
+Collaborative Filtering (CF) - maximizing Cross-Selling
+
+- Technique: Matrix factorization using Alternating Least Squares (ALS) suited for sparse matrices.
+- Mechanism: Learn from implicit feedback aggregated by the POS backend.
+- Purpose: Discover latent co-purchase patterns that content-based signals can't capture.
+
+Weighted Hybrid Scoring
+
+Content and collaborative scores are stored separately and combined at query time or in the database with weights,
+for example:
+
+`Hybrid Similarity Score = (0.4 * Content_Score) + (0.6 * Collaborative_Score)`
+
+This design balances culinary relevance with revenue-optimizing behavioral signals.
+
+---
+
+## Pipeline
+
+The system separates offline training from online serving for performance and scalability.
+
+Offline Training (Batch Processing)
+
+- Runs in the background (typically via cron during low-traffic hours).
+- Input: full history of `session_product_interactions` and product metadata.
+- Process: build a CSR interaction matrix and train ALS over several iterations.
+- Output: batch upsert of similarity scores into `product_similarities`.
+
+Online Serving (Real-time Personalization)
+
+- Runs synchronously with millisecond latency for in-session personalization.
+- Input: current product ID and the session_id of the table.
+- Process:
+    1. Candidate Generation: fetch Top-50 similar items from the `product_similarities` table.
+    2. Hard Filtering: apply explicit session preferences (e.g., remove non-vegan items if Vegan mode is on).
+    3. Soft Boosting: apply implicit session signals (e.g., spice preference, recent interactions) to boost scores.
+- Output & Caching: use score accumulation to produce a final ranked list, cache results in the `recommendations`
+  table for low-latency reads by the POS backend.
+
+---
+
+## API Endpoints Contract
+
+Activate Content-Based Training
+
+- Endpoint: `POST /api/recommend/content-based`
+- Purpose: update content-based feature matrix. Runs as a background task.
+- Payload: `{"product_id": "uuid", "force_recalculate_all": false}`
+
+Activate Collaborative Filtering Training
+
+- Endpoint: `POST /api/recommend/collaborative`
+- Purpose: retrain collaborative filtering (typically via nightly cron).
+- Payload: `{"force_recalculate_all": true, "top_k": 20}`
+
+Trigger Real-time Inference (Personalize)
+
+- Endpoint: `POST /api/recommend/personalize`
+- Purpose: called when a customer interacts with a product; computes personalized results,
+  caches them in the DB, and returns the resulting top-K list to NestJS.
+- Payload: `{"session_id": "uuid", "current_product_id": "uuid", "top_k": 5}`
