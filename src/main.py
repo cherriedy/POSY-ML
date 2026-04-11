@@ -1,6 +1,9 @@
-import uvicorn
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, BackgroundTasks
 
+from src.forecasters.prophet_engine import run_prophet_forecasting_batch
 from src.recommenders.collaborative import train_collaborative_filtering
 from src.recommenders.content_based import train_content_based
 from src.recommenders.personalize import generate_personalized_recommendation
@@ -8,17 +11,32 @@ from src.schemas.payload import (
     ContentBasedRequest,
     CollaborativeRequest,
     PersonalizeRequest,
+    IngredientRequest,
 )
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """
+    FastAPI lifespan event handler to run training pipelines on startup.
+    """
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, train_content_based)
+    await loop.run_in_executor(None, train_collaborative_filtering)
+    await loop.run_in_executor(None, run_prophet_forecasting_batch)
+    yield
+
 
 app = FastAPI(
     title="Food Recommendation API",
     description="AI Microservice for Content-Based and Collaborative Filtering",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 
 # ==========================================
-# API ROUTES
+# RECOMMENDATIONS
 # ==========================================
 @app.post("/api/recommend/content-based")
 def trigger_content_based(req: ContentBasedRequest, bg_tasks: BackgroundTasks):
@@ -96,8 +114,30 @@ def trigger_personalize(req: PersonalizeRequest):
 
 
 # ==========================================
-# SERVER STARTUP
+# INGREDIENTS
 # ==========================================
+@app.post("/api/forecast/ingredients", tags=["Inventory Forecasting"], status_code=200)
+def trigger_ingredient_forecast(
+    req: IngredientRequest, background_tasks: BackgroundTasks
+):
+    """
+    Trigger the ingredient usage forecasting pipeline using Facebook Prophet.
+
+    This endpoint is intended to be called by a NestJS Cronjob or the Admin Dashboard to forecast
+    ingredient usage for the next N days. It schedules the forecasting process as a background task,
+    allowing the API to respond immediately with a processing status while the actual forecasting
+    runs asynchronously. The number of days to forecast is specified in the request payload.
+    """
+    background_tasks.add_task(run_prophet_forecasting_batch, req.forecast_days)
+
+    return {
+        "status": "processing",
+        "message": f"Prophet forecasting pipeline started for the next {req.forecast_days} days.",
+    }
+
+
+# Start the server if running main.py file
 if __name__ == "__main__":
-    # reload=True enables auto-restart when code changes.
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    import uvicorn
+
+    uvicorn.run("src.main:app", host="0.0.0.0", port=8000, reload=True)

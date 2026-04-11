@@ -1,4 +1,5 @@
 from typing import Optional, List
+
 from pydantic import BaseModel
 
 
@@ -37,3 +38,12 @@ class PersonalizeRequest(BaseModel):
     session_id: str
     basket_product_ids: List[str]
     top_k: Optional[int] = 5
+
+
+class IngredientRequest(BaseModel):
+    """
+    Request schema for ingredient forcast. It includes an int `forcast_days` to specify the number
+    of days to get prediction for each ingredient.
+    """
+
+    forcast_days: int = 7
