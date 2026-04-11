@@ -1,6 +1,8 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, BackgroundTasks
 
 from src.forecasters.prophet_engine import run_prophet_forecasting_batch
@@ -14,6 +16,8 @@ from src.schemas.payload import (
     IngredientRequest,
 )
 
+# Load environment variables from .env file
+load_dotenv()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -27,12 +31,20 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(
-    title="Food Recommendation API",
-    description="AI Microservice for Content-Based and Collaborative Filtering",
-    version="1.0.0",
-    lifespan=lifespan,
-)
+env = os.environ.get("ENV", "prod")
+if env == "dev":
+    app = FastAPI(
+        title="Food Recommendation API",
+        description="AI Microservice for Content-Based and Collaborative Filtering",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+else:
+    app = FastAPI(
+        title="Food Recommendation API",
+        description="AI Microservice for Content-Based and Collaborative Filtering",
+        version="1.0.0",
+    )
 
 
 # ==========================================

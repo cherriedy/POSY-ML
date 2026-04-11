@@ -1,4 +1,4 @@
-# HYBRID FOOD RECOMMENDATION ENGINE
+# HYBRID FOOD RECOMMENDATION ENGINE (POSY-ML)
 
 ## System Overview
 
@@ -12,7 +12,7 @@ PostgreSQL for data storage, and Python libraries like scikit-learn and implicit
 ## Folder Structure
 
 ```text
-recommendation-service/
+POSY-ML/
 │
 ├── src/
 │   ├── core/
@@ -30,8 +30,13 @@ recommendation-service/
 │   │   ├── collaborative.py      # Alternating Least Squares (ALS) training module
 │   │   └── personalize.py        # Real-time inference, hard/soft filtering & caching
 │   │
+│   ├── forecasters/
+│   │   ├── __init__.py
+│   │   ├── prophet_engine.py     # Batch ingredient forecasting using Prophet
+│   │   └── prophet_config.py     # Prophet model configuration and hyperparameters
+│   │
 │   └── main.py                   # Application entrypoint, FastAPI endpoints
-│
+|
 ├── requirements.txt              # Python dependencies 
 └── README.md                     # System architecture documentation
 ```
@@ -71,7 +76,7 @@ This design balances culinary relevance with revenue-optimizing behavioral signa
 
 The system separates offline training from online serving for performance and scalability.
 
-Offline Training (Batch Processing)
+- Offline Training (Batch Processing)
 
 - Runs in the background (typically via cron during low-traffic hours).
 - Input: full history of `session_product_interactions` and product metadata.
@@ -99,6 +104,14 @@ Activate Content-Based Training
 - Purpose: update content-based feature matrix. Runs as a background task.
 - Payload: `{"product_id": "uuid", "force_recalculate_all": false}`
 
+Ingredient Forecasting (Inventory)
+
+- Endpoint: `POST /api/forecast/ingredients`
+- Purpose: run the Prophet-based ingredient usage forecasting pipeline for the next N days.
+- Payload: `{"forecast_days": 7}`
+
+Note: the request model field is `forecast_days` (previously there was a typo `forcast_days`).
+
 Activate Collaborative Filtering Training
 
 - Endpoint: `POST /api/recommend/collaborative`
@@ -111,3 +124,42 @@ Trigger Real-time Inference (Personalize)
 - Purpose: called when a customer interacts with a product; computes personalized results,
   caches them in the DB, and returns the resulting top-K list to NestJS.
 - Payload: `{"session_id": "uuid", "current_product_id": "uuid", "top_k": 5}`
+
+Environment & Development notes
+
+- The application reads an `ENV` variable (from the OS environment or `.env`). If `ENV=dev` the
+  FastAPI lifespan handler is enabled and will run offline training pipelines (content-based,
+  collaborative, and forecasting) on startup. This is intended for development convenience only.
+
+- To enable development-mode startup tasks, create a `.env` file at the project root with:
+
+```dotenv
+ENV=dev
+DATABASE_URL="postgresql://pos:12345@localhost:5432/posdb"
+```
+
+- In production do NOT set `ENV=dev` so the startup training won't run automatically.
+
+Running the server (development)
+
+Install dependencies and run with uvicorn (from project root):
+
+```bash
+python -m pip install -r requirements.txt
+uvicorn "src.main:app" --host 0.0.0.0 --port 8000 --reload
+```
+
+Troubleshooting
+
+- If you saw this error during startup:
+
+  TypeError: 'generator' object is not an async iterator
+
+  it usually means a lifespan handler was defined as a regular generator but not as an async-context-manager. The codebase now enables a proper async lifespan handler only when `ENV=dev` to avoid this problem in production.
+
+- If interactive plots fail with "Importing plotly failed. Interactive plots will not work.", install `plotly` if you need visualization: `python -m pip install plotly`.
+
+Further work
+
+- Prophet configuration has been considered for extraction to a config file (to keep model hyperparameters and explainers in one place). If you'd like, I can extract the Prophet parameters to `src/core/prophet_config.py` and document each parameter inline.
+

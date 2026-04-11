@@ -42,8 +42,8 @@ class PersonalizeRequest(BaseModel):
 
 class IngredientRequest(BaseModel):
     """
-    Request schema for ingredient forcast. It includes an int `forcast_days` to specify the number
+    Request schema for ingredient forecast. It includes an int `forecast_days` to specify the number
     of days to get prediction for each ingredient.
     """
 
-    forcast_days: int = 7
+    forecast_days: int = 7
