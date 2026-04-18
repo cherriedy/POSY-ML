@@ -1,5 +1,3 @@
-# Prophet model configuration for POSY-ML
-
 PROPHET_CONFIG = {
     # Width of the uncertainty intervals provided by Prophet (e.g., 0.95 for 95% confidence)
     "interval_width": 0.95,

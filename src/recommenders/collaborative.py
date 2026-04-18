@@ -1,25 +1,39 @@
 import os
-# Fix cảnh báo OpenBLAS threadpool của thư viện implicit
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
 import implicit
 import pandas as pd
+import numpy as np
 from psycopg2.extras import execute_values
 from scipy.sparse import csr_matrix
 
 from src.core.database import get_connection
 
+# IMPORT CONFIGURATIONS
+from src.core.recommender_config import (
+    WEIGHT_VIEW,
+    WEIGHT_ORDER,
+    WEIGHT_QUANTITY,
+    HYBRID_CONTENT_WEIGHT,
+    HYBRID_COLLABORATIVE_WEIGHT,
+    ALS_FACTORS,
+    ALS_ITERATIONS,
+    ALS_REGULARIZATION,
+    MIN_SCORE_THRESHOLD,
+    SIMILARITY_MIN_LIMIT,
+)
 
 def train_collaborative_filtering(top_k=20):
     """
     Core engine for the Collaborative Filtering (CF) Recommendation System.
 
     Workflow:
-    1. Extracts implicit feedback (interaction_score) from Table Sessions.
-    2. Maps UUIDs to integers (required by machine learning math).
-    3. Builds a compressed Sparse Matrix (CSR).
-    4. Trains the Alternating Least Squares (ALS) model to find hidden patterns.
-    5. Extracts item-item similarities and upserts collaborative_score to the DB.
+    1. Extracts raw interaction metrics (views, orders, quantity) from DB.
+    2. Calculates interaction_score on-the-fly using Pandas vectorization.
+    3. Maps UUIDs to integers (required by machine learning math).
+    4. Builds a compressed Sparse Matrix (CSR).
+    5. Trains the Alternating Least Squares (ALS) model to find hidden patterns.
+    6. Extracts item-item similarities and upserts collaborative_score to the DB.
     """
     print("Initializing Collaborative Filtering (ALS) training...")
     conn = get_connection()
@@ -28,11 +42,10 @@ def train_collaborative_filtering(top_k=20):
         # ==========================================
         # DATA EXTRACTION
         # ==========================================
-        # We only need sessions, products, and their interaction scores.
+        # We fetch raw facts instead of pre-calculated scores for maximum flexibility.
         query = """
-            SELECT session_id, product_id, interaction_score 
-            FROM session_product_interactions
-            WHERE interaction_score > 0;
+            SELECT session_id, product_id, view_count, order_count, total_quantity 
+            FROM session_product_interactions;
         """
 
         with conn.cursor() as cur:
@@ -48,8 +61,24 @@ def train_collaborative_filtering(top_k=20):
             )
             return
 
-        # Ensure scores are floats for Scipy
-        df["interaction_score"] = df["interaction_score"].astype(float)
+        # ==========================================
+        # INTERACTION SCORE CALCULATION
+        # ==========================================
+        print(
+            f"Calculating interaction_score using Weights: V={WEIGHT_VIEW}, O={WEIGHT_ORDER}, Q={WEIGHT_QUANTITY}..."
+        )
+        # We apply the weights from config file
+        df["interaction_score"] = (
+            df["view_count"].astype(float) * WEIGHT_VIEW
+            + df["order_count"].astype(float) * WEIGHT_ORDER
+            + df["total_quantity"].astype(float) * WEIGHT_QUANTITY
+        )
+
+        # Ensure scores are normalized between 0 and 1.0 (Scipy requirement)
+        df["interaction_score"] = np.clip(df["interaction_score"], 0, 1.0)
+
+        # Filter out very weak signals to keep the matrix clean
+        df = df[df["interaction_score"] > MIN_SCORE_THRESHOLD]
 
         # ==========================================
         # UUID TO INTEGER MAPPING
@@ -93,13 +122,18 @@ def train_collaborative_filtering(top_k=20):
         # ==========================================
         # TRAIN ALS MODEL
         # ==========================================
-        print("Training Alternating Least Squares (ALS) model...")
+        print(
+            f"Training ALS model (Factors: {ALS_FACTORS}, Iterations: {ALS_ITERATIONS})..."
+        )
 
-        # Initialize the model.
+        # Initialize the model using hyperparameters from config.
         # factors: Number of latent features (hidden patterns to discover).
         # iterations: How many times it alternates between User and Item matrices.
         model = implicit.als.AlternatingLeastSquares(
-            factors=50, regularization=0.1, iterations=20, random_state=42
+            factors=ALS_FACTORS,
+            regularization=ALS_REGULARIZATION,
+            iterations=ALS_ITERATIONS,
+            random_state=42,
         )
 
         # Fit the model using the user-item matrix
@@ -128,36 +162,38 @@ def train_collaborative_filtering(top_k=20):
                 final_score = float(score)
 
                 # Only save meaningful correlations
-                if final_score >= 0.1:
-                    # Cung cấp giá trị mặc định để tránh lỗi Not-Null khi INSERT cặp món ăn mới
+                if final_score >= SIMILARITY_MIN_LIMIT:
+                    # Provide default values to prevent Not-Null errors on first-time pairs
                     default_content_score = 0.0
-                    default_similarity_score = 0.6 * final_score
+                    # Initial similarity calculation using weights from config
+                    initial_similarity = HYBRID_COLLABORATIVE_WEIGHT * final_score
 
                     records_to_update.append(
                         (
-                            current_product_uuid,      # product_a_id
+                            current_product_uuid,  # product_a_id
                             recommended_product_uuid,  # product_b_id
-                            final_score,               # collaborative_score
-                            default_content_score,     # content_score
-                            default_similarity_score   # similarity_score
+                            final_score,  # collaborative_score
+                            default_content_score,  # content_score
+                            initial_similarity,  # similarity_score
                         )
                     )
 
         if records_to_update:
             print(f"Updating DB with {len(records_to_update)} collaborative scores...")
 
-            # Note: We ONLY update the collaborative_score here.
-            # We don't overwrite the content_score.
-            # We also calculate the hybrid similarity_score on the fly!
-            update_query = """
+            # Note:
+            # We ONLY update the collaborative_score here, we don't overwrite the content_score.
+            # We also calculate the hybrid similarity_score on the fly using config weights.
+            update_query = f"""
                 INSERT INTO product_similarities 
                     (product_a_id, product_b_id, collaborative_score, content_score, similarity_score)
                 VALUES %s
                 ON CONFLICT (product_a_id, product_b_id) DO UPDATE
                 SET 
                     collaborative_score = EXCLUDED.collaborative_score,
-                        -- Hybrid Score Logic: 40%% Content + 60%% Collaborative
-                    similarity_score = (0.4 * product_similarities.content_score) + (0.6 * EXCLUDED.collaborative_score),
+                    -- Hybrid Score Logic using config weights
+                    similarity_score = ({HYBRID_CONTENT_WEIGHT} * product_similarities.content_score) + 
+                                       ({HYBRID_COLLABORATIVE_WEIGHT} * EXCLUDED.collaborative_score),
                     updated_at = NOW();
             """
 
@@ -176,7 +212,3 @@ def train_collaborative_filtering(top_k=20):
     finally:
         if conn:
             conn.close()
-
-
-# if __name__ == "__main__":
-#     train_collaborative_filtering()

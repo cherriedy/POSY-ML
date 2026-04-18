@@ -7,7 +7,7 @@ from prophet import Prophet
 from psycopg2.extras import execute_values
 
 from src.core.database import get_connection
-from src.forecasters.prophet_config import PROPHET_CONFIG
+from src.core.prophet_config import PROPHET_CONFIG
 
 logger = logging.getLogger(__name__)
 
